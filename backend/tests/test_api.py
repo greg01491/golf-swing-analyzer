@@ -1020,6 +1020,43 @@ def test_capture_arm_disarm_and_manual_trigger(client):
     assert detail["metadata"]["club"] == "7_iron"
 
 
+def test_desktop_exit_stops_capture_and_gates_new_starts_until_next_launch(client):
+    client.put("/api/capture/club", json={"club": "7_iron"})
+    assert client.post("/api/capture/arm").status_code == 200
+    assert client.get("/api/capture/status").json()["running"] is True
+
+    assert client.post("/api/capture/session/open").json() == {"ready": True}
+    reopened = client.get("/api/capture/status").json()
+    assert reopened["running"] is False
+    assert reopened["armed"] is False
+
+    assert client.post("/api/capture/preview/start").status_code == 200
+    preview_stop = client.post("/api/capture/disarm?immediate=true")
+    assert preview_stop.status_code == 200, preview_stop.text
+    preview_status = client.get("/api/capture/status").json()
+    assert preview_status["running"] is False
+    assert preview_status["armed"] is False
+    assert preview_status["camera_health"] == {}
+
+    assert client.post("/api/capture/session/open").json() == {"ready": True}
+    assert client.post("/api/capture/arm").status_code == 200
+    stopped = client.post("/api/capture/disarm?immediate=true")
+    assert stopped.status_code == 200, stopped.text
+    status = client.get("/api/capture/status").json()
+    assert status["running"] is False
+    assert status["armed"] is False
+    assert status["mic_level_db"] is None
+    assert status["camera_health"] == {}
+
+    assert client.post("/api/capture/preview/start").status_code == 500
+    assert client.post("/api/capture/trigger").status_code == 500
+
+    assert client.post("/api/capture/session/open").json() == {"ready": True}
+    assert client.get("/api/capture/status").json()["armed"] is False
+    assert client.post("/api/capture/arm").status_code == 200
+    assert client.get("/api/capture/status").json()["armed"] is True
+
+
 def test_arming_works_after_the_calibration_wizard_started_the_cameras(tmp_path, config, processor):
     """Regression: the calibration wizard starts the cameras only, but
     `running` means "cameras up", so arm() skipped start() and left the mic

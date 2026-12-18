@@ -3,6 +3,7 @@ session -- the module the audio-trigger service (Phase 2) will call into."""
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -56,14 +57,75 @@ class CaptureService:
             }
 
         self.writer = SessionWriter(resolve_state_path(config.storage.data_dir))
+        self._stop_event = threading.Event()
 
     def start(self) -> None:
+        self._stop_event.clear()
+        try:
+            for stream in self.streams.values():
+                stream.start()
+        except Exception as start_error:
+            self.request_stop()
+            cleanup_errors = []
+            try:
+                self.release_sources()
+            except Exception as exc:
+                cleanup_errors.append(exc)
+            try:
+                self.wait_stopped()
+            except Exception as exc:
+                cleanup_errors.append(exc)
+            if cleanup_errors:
+                raise ExceptionGroup(
+                    "capture startup failed and cleanup was incomplete",
+                    [start_error, *cleanup_errors],
+                ) from start_error
+            raise
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
         for stream in self.streams.values():
-            stream.start()
+            stream.request_stop()
+
+    def release_sources(self) -> None:
+        errors = []
+        for stream in self.streams.values():
+            try:
+                stream.release_source()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise RuntimeError(
+                f"failed to release camera sources: {'; '.join(str(error) for error in errors)}"
+            ) from errors[0]
+
+    def wait_stopped(self) -> None:
+        errors = []
+        for stream in self.streams.values():
+            try:
+                stream.wait_stopped()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise RuntimeError(
+                f"failed to stop camera streams: {'; '.join(str(error) for error in errors)}"
+            ) from errors[0]
 
     def stop(self) -> None:
-        for stream in self.streams.values():
-            stream.stop()
+        self.request_stop()
+        errors = []
+        try:
+            self.release_sources()
+        except Exception as exc:
+            errors.append(exc)
+        try:
+            self.wait_stopped()
+        except Exception as exc:
+            errors.append(exc)
+        if errors:
+            raise RuntimeError(
+                f"failed to stop capture service: {'; '.join(str(error) for error in errors)}"
+            ) from errors[0]
 
     def capture_now(self, trigger_time: float | None = None, club: str | None = None) -> Path:
         """trigger_time defaults to now (manual/dev capture); the audio
@@ -78,7 +140,13 @@ class CaptureService:
         start_time = trigger_time - pre
         clips = {}
         for role, stream in self.streams.items():
-            raw = extract_window(stream.buffer, trigger_time, pre, duration)
+            raw = extract_window(
+                stream.buffer,
+                trigger_time,
+                pre,
+                duration,
+                cancel_event=self._stop_event,
+            )
             raw_duration = raw[-1].timestamp - raw[0].timestamp if len(raw) > 1 else 0.0
             self.camera_meta[role].update(
                 {
