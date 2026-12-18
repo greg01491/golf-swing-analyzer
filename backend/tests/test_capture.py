@@ -1,13 +1,15 @@
+import threading
 import time
 
 import numpy as np
 import pytest
 
 from golf_sim.capture.buffer import RollingBuffer
-from golf_sim.capture.extract import ExtractTimeoutError, extract_window
+from golf_sim.capture.extract import CaptureCancelledError, ExtractTimeoutError, extract_window
 from golf_sim.capture.frame import Frame
 from golf_sim.capture.service import CaptureService
 from golf_sim.capture.source import SyntheticCameraSource
+from golf_sim.capture.stream import CameraStream
 from golf_sim.config import (
     AnalysisConfig,
     ApiConfig,
@@ -72,6 +74,153 @@ def test_extract_window_times_out_if_buffer_never_fills():
             poll_interval_s=0.01,
             timeout_s=0.05,
         )
+
+
+def _fill_capture_buffers(service, trigger_time, complete_roles):
+    pre = service.config.audio_trigger.pre_capture_delay_s
+    duration = service.config.audio_trigger.capture_duration_s
+    start = trigger_time - pre
+    end = start + duration
+    for role, stream in service.streams.items():
+        latest = end if role in complete_roles else end - 0.05
+        for index in range(4):
+            timestamp = start + (latest - start) * index / 3
+            stream.buffer.push(Frame(timestamp=timestamp, image=_tiny_frame()))
+
+
+def test_shutdown_cancels_capture_missing_post_impact_frames(tmp_path, monkeypatch):
+    config = _tiny_config(tmp_path)
+    service = CaptureService(
+        config,
+        sources={
+            dev.role: SyntheticCameraSource(fps=dev.fps, width=dev.width, height=dev.height)
+            for dev in config.cameras.devices
+        },
+    )
+    existing_session = service.writer.sessions_dir / "existing-session"
+    existing_session.mkdir(parents=True)
+    sentinel = existing_session / "metadata.json"
+    sentinel.write_text('{"session_id":"existing-session"}')
+    trigger_time = time.monotonic() + 1
+    _fill_capture_buffers(service, trigger_time, {"camera_1"})
+    service.request_stop()
+    writes = []
+    monkeypatch.setattr(
+        service.writer,
+        "write_session",
+        lambda *args, **kwargs: writes.append(args),
+    )
+
+    with pytest.raises(CaptureCancelledError, match="capture stopped"):
+        service.capture_now(trigger_time)
+
+    assert writes == []
+    assert sentinel.read_text() == '{"session_id":"existing-session"}'
+
+
+def test_shutdown_allows_complete_capture_write_to_finish(tmp_path, monkeypatch):
+    config = _tiny_config(tmp_path)
+    service = CaptureService(
+        config,
+        sources={
+            dev.role: SyntheticCameraSource(fps=dev.fps, width=dev.width, height=dev.height)
+            for dev in config.cameras.devices
+        },
+    )
+    trigger_time = time.monotonic() + 1
+    _fill_capture_buffers(service, trigger_time, {"camera_1", "camera_2"})
+    service.request_stop()
+
+    writing = threading.Event()
+    finish_write = threading.Event()
+    writes = []
+
+    def write_session(*args, **kwargs):
+        writing.set()
+        assert finish_write.wait(1)
+        writes.append(args)
+        return tmp_path / "saved-session"
+
+    monkeypatch.setattr(service.writer, "write_session", write_session)
+    result = []
+    capture = threading.Thread(target=lambda: result.append(service.capture_now(trigger_time)))
+    capture.start()
+    assert writing.wait(1)
+    assert capture.is_alive()
+    finish_write.set()
+    capture.join(1)
+
+    assert not capture.is_alive()
+    assert result == [tmp_path / "saved-session"]
+    assert len(writes) == 1
+
+
+def test_camera_stop_releases_blocked_read_and_discards_late_frame():
+    class BlockingCameraSource:
+        fps = 30.0
+
+        def __init__(self):
+            self.read_started = threading.Event()
+            self.released = threading.Event()
+            self.closed = False
+
+        def open(self):
+            pass
+
+        def read(self):
+            self.read_started.set()
+            self.released.wait(1)
+            return Frame(timestamp=time.monotonic(), image=_tiny_frame())
+
+        def close(self):
+            self.closed = True
+            self.released.set()
+
+    source = BlockingCameraSource()
+    stream = CameraStream("camera_1", source, RollingBuffer(max_age_s=1))
+    stream.start()
+    assert source.read_started.wait(1)
+
+    stream.request_stop()
+    stream.release_source()
+    stream.wait_stopped()
+
+    assert source.closed
+    assert stream.buffer.latest() is None
+
+
+def test_capture_start_failure_releases_every_camera_already_opened(tmp_path):
+    class TrackingCameraSource:
+        fps = 30.0
+
+        def __init__(self, fail_open=False):
+            self.fail_open = fail_open
+            self.closed = False
+
+        def open(self):
+            if self.fail_open:
+                raise RuntimeError("open failed")
+
+        def read(self):
+            time.sleep(0.001)
+            return None
+
+        def close(self):
+            self.closed = True
+
+    config = _tiny_config(tmp_path)
+    first = TrackingCameraSource()
+    second = TrackingCameraSource(fail_open=True)
+    service = CaptureService(
+        config,
+        sources={"camera_1": first, "camera_2": second},
+    )
+
+    with pytest.raises(RuntimeError, match="open failed"):
+        service.start()
+
+    assert first.closed
+    assert second.closed
 
 
 def _tiny_config(tmp_path) -> Config:

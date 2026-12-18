@@ -149,6 +149,20 @@ Backend, processing, and calibration failures are recorded in
 `%APPDATA%\golf-swing-analyzer\logs\backend.log`; renderer, API-client, and
 window failures are recorded alongside it in `renderer.log`.
 
+Closing the main window, choosing **File > Exit**, or restarting to install an
+update stops microphone listening and camera buffering before the desktop exits.
+Minimizing the window or switching tabs does not stop capture. If a swing has not
+yet accumulated its complete camera window when shutdown begins, that in-progress
+swing is discarded; a complete clip already being saved can finish. At the next
+launch the analyzer starts disarmed and requires an explicit **arm listening**.
+
+The desktop also stops capture when it has connected to a backend started
+separately, but it does not terminate that backend. If the app cannot confirm
+that capture stopped, choose **Keep App Open** to retry. **Close Anyway** may
+leave a separately started backend recording; check the warning and close that
+backend separately if necessary. Capture status is idle when `running` and
+`armed` are false, `mic_level_db` is null, and `camera_health` is empty.
+
 On a fresh installation, capture remains disabled until the startup readiness
 banner confirms that the pose engine and microphone are available and the
 two-camera calibration workflow has been completed.

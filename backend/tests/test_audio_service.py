@@ -1,5 +1,9 @@
+import threading
 import time
 
+import numpy as np
+
+from golf_sim.audio.block import AudioBlock
 from golf_sim.audio.service import AudioTriggerService
 from golf_sim.audio.source import SyntheticAudioSource
 from golf_sim.audio.trigger import TriggerDetector
@@ -55,3 +59,41 @@ def test_manual_trigger_fires_even_when_disarmed():
     service.stop()
 
     assert len(triggers) == 1
+
+
+def test_stop_releases_blocked_read_without_dispatching_late_audio():
+    class BlockingAudioSource:
+        def __init__(self):
+            self.read_started = threading.Event()
+            self.released = threading.Event()
+            self.closed = False
+
+        def open(self):
+            pass
+
+        def read(self):
+            self.read_started.set()
+            self.released.wait(1)
+            return AudioBlock(timestamp=time.monotonic(), samples=np.ones(256, dtype=np.float32))
+
+        def close(self):
+            self.closed = True
+            self.released.set()
+
+    source = BlockingAudioSource()
+    triggers = []
+    service = AudioTriggerService(
+        source,
+        TriggerDetector(threshold_db=-20.0, cooldown_s=0.03),
+        on_trigger=triggers.append,
+    )
+
+    service.start()
+    service.arm()
+    assert source.read_started.wait(1)
+    service.request_stop()
+    service.release_source()
+    service.wait_stopped()
+
+    assert source.closed
+    assert triggers == []

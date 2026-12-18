@@ -32,6 +32,7 @@ class CameraStream:
         self._consecutive_blanks = 0
         self.reopen_count = 0
         self._stop = threading.Event()
+        self._source_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     @property
@@ -39,10 +40,22 @@ class CameraStream:
         return self._consecutive_failures < _UNHEALTHY_AFTER_FAILURES
 
     def start(self) -> None:
-        self.source.open()
+        with self._source_lock:
+            self.source.open()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name=f"camera-{self.role}", daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception as start_error:
+            self._thread = None
+            try:
+                self.release_source()
+            except Exception as close_error:
+                raise ExceptionGroup(
+                    f"failed to start camera {self.role} and release its source",
+                    [start_error, close_error],
+                ) from start_error
+            raise
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -51,6 +64,8 @@ class CameraStream:
             except Exception as exc:  # device yanked mid-read must not kill the thread (NFR5)
                 frame = None
                 self.last_error = str(exc)
+            if self._stop.is_set():
+                break
             if frame is not None:
                 self.buffer.push(frame)
                 self._consecutive_failures = 0
@@ -81,15 +96,40 @@ class CameraStream:
         self._consecutive_blanks = 0
         self.reopen_count += 1
         try:
-            self.source.close()
-            self.source.open()
+            with self._source_lock:
+                self.source.close()
+                if not self._stop.is_set():
+                    self.source.open()
         except Exception as exc:
             self.last_error = str(exc)
             logger.exception("camera %s reopen failed", self.role)
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
+
+    def release_source(self) -> None:
+        with self._source_lock:
+            self.source.close()
+
+    def wait_stopped(self, timeout_s: float = 2.0) -> None:
         if self._thread is not None:
-            self._thread.join(timeout=2.0)
+            self._thread.join(timeout=timeout_s)
+            if self._thread.is_alive():
+                raise TimeoutError(f"camera {self.role} did not stop within {timeout_s:g} seconds")
             self._thread = None
-        self.source.close()
+
+    def stop(self) -> None:
+        self.request_stop()
+        errors: list[Exception] = []
+        try:
+            self.release_source()
+        except Exception as exc:
+            errors.append(exc)
+        try:
+            self.wait_stopped()
+        except Exception as exc:
+            errors.append(exc)
+        if errors:
+            raise RuntimeError(
+                f"failed to stop camera {self.role}: {'; '.join(str(error) for error in errors)}"
+            ) from errors[0]

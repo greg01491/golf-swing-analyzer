@@ -1001,9 +1001,24 @@ def create_app(
             raise HTTPException(500, f"failed to arm: {_describe(exc)}") from exc
         return {"armed": True}
 
+    @app.post("/api/capture/session/open")
+    def open_capture_session():
+        try:
+            runtime.open_desktop_session()
+        except Exception as exc:
+            logger.exception("desktop capture session startup failed")
+            raise HTTPException(
+                500, f"failed to open desktop capture session: {_describe(exc)}"
+            ) from exc
+        return {"ready": True}
+
     @app.post("/api/capture/disarm")
-    def disarm():
-        runtime.disarm()
+    def disarm(immediate: bool = False):
+        try:
+            runtime.disarm(immediate=immediate)
+        except Exception as exc:
+            logger.exception("capture disarm failed")
+            raise HTTPException(500, f"failed to stop capture: {_describe(exc)}") from exc
         return {"armed": False}
 
     @app.post("/api/capture/trigger")
